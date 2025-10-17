@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>KD-트리 시각화 — 자동 축소/무스크롤 + 직교 엣지</title>
+<style>
+  :root{
+    --bg:#0b0f14; --panel:#111a2a; --line:#22304a; --text:#e8f0ff; --muted:#a3b3d3;
+    --accent:#57c7ff; --good:#7dffb3; --warn:#ffc94d; --danger:#ff6b6b;
+    --node:#172238; --leaf:#1a2a45; --key:#203356; --hl:#2e4d84;
+  }
+  html,body{height:100%; background:var(--bg); color:var(--text);
+    font-family:system-ui,-apple-system,Segoe UI,Roboto,Pretendard,Apple SD Gothic Neo,Noto Sans KR,sans-serif}
+  *{box-sizing:border-box}
+  .wrap{max-width:1150px; margin:20px auto; padding:0 14px; display:flex; flex-direction:column; gap:14px}
+
+  .head{display:grid; grid-template-columns:repeat(12,1fr); gap:10px;
+    background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:14px}
+  .head>*{grid-column:auto / span 3}
+  .head .wide{grid-column:1 / -1}
+  label{font-size:12px; color:var(--muted); margin-bottom:6px; display:block}
+  input[type="number"]{width:100%; padding:10px 12px; border:1px solid var(--line);
+    border-radius:12px; background:#0f1626; color:var(--text)}
+  button{padding:10px 14px; border:1px solid var(--line); border-radius:12px; background:#152033; color:var(--text); cursor:pointer}
+  button:hover{outline:1px solid var(--accent)}
+  button.primary{background:linear-gradient(180deg,#1a3550,#10243d)}
+  button.good{background:linear-gradient(180deg,#1b3f31,#0f2d24)}
+  button.warn{background:linear-gradient(180deg,#3b3214,#2a220c)}
+  button.ghost{background:#0f1626}
+
+  .row{background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:12px;
+    display:grid; grid-template-columns:1fr auto; gap:10px; align-items:center}
+  .chips{display:flex; gap:8px; flex-wrap:wrap}
+  .chip{background:#13203a; border:1px solid var(--line); border-radius:999px; padding:6px 10px; font-weight:700; letter-spacing:.2px}
+  .chip.pending{background:#183455}
+  .chip.done{opacity:.45}
+
+  .grid{background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:0}
+  /* 스크롤바가 생기지 않도록 숨기고, 내부를 자동 축소(scale)로 맞춥니다. */
+  .treeScroll{overflow:hidden; max-height:70vh; border-top-left-radius:14px; border-top-right-radius:14px; position:relative}
+  /* zoomWrap은 실제 캔버스를 scale로 축소합니다. */
+  .zoomWrap{position:relative; transform-origin:0 0}
+
+  .canvas{position:relative}
+  svg.edges{position:absolute; inset:0; pointer-events:none}
+
+  .node{
+    position:absolute; transform:translateY(-50%); /* 가로 -50% 제거(실측폭 반영 중앙 배치) */
+    background:var(--node); border:1px solid var(--line); border-radius:12px;
+    padding:6px 8px; display:flex; align-items:center; gap:6px; box-shadow:0 2px 6px rgba(0,0,0,.25);
+    white-space:nowrap
+  }
+  .node.leaf{background:var(--leaf)}
+  .key{background:var(--key); padding:6px 8px; border-radius:8px; font-weight:700; min-width:26px; text-align:center}
+  .key.hl{background:var(--hl)}
+  .tuple{display:flex; gap:6px}
+  .dimtag{margin-left:6px; font-size:11px; color:var(--muted)}
+
+  .status{display:flex; justify-content:space-between; align-items:center; gap:10px; padding:10px 12px; border-top:1px solid var(--line); color:var(--muted)}
+  .controls{display:flex; gap:8px; align-items:center}
+  .log{max-height:140px; overflow:auto; background:#0f1626; border-top:1px solid var(--line); padding:10px 12px; line-height:1.5}
+  .muted{color:var(--muted); font-size:12px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div>
+      <label>차원 k (2~6)</label>
+      <input id="kInput" type="number" min="2" max="6" value="3"/>
+    </div>
+    <div>
+      <label>삽입 후보 개수</label>
+      <input id="insCountInput" type="number" min="5" max="50" value="16"/>
+    </div>
+    <div>
+      <label>삭제 후보 개수 (삽입 집합의 부분집합)</label>
+      <input id="delCountInput" type="number" min="3" max="40" value="8"/>
+    </div>
+    <div>
+      <label>&nbsp;</label>
+      <button id="startBtn" class="primary">시작 (숫자 생성 & 초기화)</button>
+    </div>
+    <div class="wide muted">
+      규칙: 레벨 d의 분기 차원은 <strong>d % k</strong>. 비교 차원의 값이 같으면 오른쪽으로 보냅니다(동차원 Tie→Right).<br/>
+      삭제: (1) 단말은 즉시 삭제 (2) 오른쪽 자식이 있으면 해당 분기 차원의 <strong>최소</strong>로 대체 (3) 왼쪽만 있으면 해당 분기 차원의 <strong>최대</strong>로 대체.
+    </div>
+  </div>
+
+  <div class="row">
+    <div><strong>삽입 후보</strong><div id="insChips" class="chips"></div></div>
+    <div><button id="doInsert" class="good">삽입 1개 진행</button></div>
+  </div>
+
+  <div class="row">
+    <div><strong>삭제 후보</strong><div id="delChips" class="chips"></div></div>
+    <div><button id="doDelete" class="warn">삭제 1개 진행</button></div>
+  </div>
+
+  <div class="grid">
+    <div class="treeScroll" id="treeScroll">
+      <div class="zoomWrap" id="zoomWrap">
+        <div id="canvas" class="canvas">
+          <svg id="edgeSvg" class="edges"></svg>
+        </div>
+      </div>
+    </div>
+    <div class="status">
+      <div class="muted">동일 레벨은 동일 Y좌표, 노드 폭 실측 + 자동 여백 보정, 화면에 맞추어 자동 축소</div>
+      <div class="controls">
+        <button id="undoBtn" class="ghost">◀ 이전 단계</button>
+        <button id="redoBtn" class="ghost">다음 단계 ▶</button>
+        <span id="sizeInfo"></span>
+      </div>
+    </div>
+    <div id="log" class="log"></div>
+  </div>
+</div>
+
+<script>
+/* ========= 로깅 ========= */
+let logLines = [];
+function log(msg){
+  logLines.push(msg);
+  const box=document.getElementById('log');
+  const line=document.createElement('div'); line.textContent=msg; box.appendChild(line);
+  box.scrollTop=box.scrollHeight;
+}
+
+/* ========= 유틸 ========= */
+function el(tag, cls, text){
+  const e=document.createElement(tag); if(cls) e.className=cls; if(text!==undefined) e.textContent=String(text); return e;
+}
+function randInt(a,b){ return Math.floor(Math.random()*(b-a+1))+a; }
+function randPoint(k){ return Array.from({length:k},()=>randInt(1,99)); }
+function randUniquePoints(n,k){
+  const s=new Set(); const out=[];
+  while(out.length<n){
+    const p=randPoint(k); const key=p.join(',');
+    if(!s.has(key)){ s.add(key); out.push(p); }
+  }
+  return out;
+}
+function chipLabel(p){ return '('+p.join(', ')+')'; }
+function eqPoint(a,b){ if(a.length!==b.length) return false; for(let i=0;i<a.length;i++) if(a[i]!==b[i]) return false; return true; }
+function lexLess(a,b){ for(let i=0;i<a.length;i++){ if(a[i]<b[i]) return true; if(a[i]>b[i]) return false; } return false; }
+
+/* ========= KD-트리 ========= */
+class KDNode{
+  constructor(point){ this.p=[...point]; this.left=null; this.right=null; }
+}
+class KDTree{
+  constructor(k){ this.k=k; this.root=null; }
+
+  insert(point){ this.root=this._insertRec(this.root, point, 0); log(`삽입: ${chipLabel(point)}`); }
+  _insertRec(node, point, depth){
+    if(!node) return new KDNode(point);
+    const dim = depth % this.k;
+    if(point[dim] < node.p[dim]) node.left = this._insertRec(node.left, point, depth+1);
+    else if(point[dim] > node.p[dim]) node.right = this._insertRec(node.right, point, depth+1);
+    else node.right = this._insertRec(node.right, point, depth+1); // tie→right
+    return node;
+  }
+
+  search(point){ return this._searchRec(this.root, point, 0); }
+  _searchRec(node, point, depth){
+    if(!node) return false;
+    if(eqPoint(node.p, point)) return true;
+    const dim = depth % this.k;
+    if(point[dim] < node.p[dim]) return this._searchRec(node.left, point, depth+1);
+    else return this._searchRec(node.right, point, depth+1); // tie 포함
+  }
+
+  delete(point){
+    if(!this.root){ log(`빈 트리: ${chipLabel(point)} 삭제 불가`); return; }
+    this.root = this._deleteRec(this.root, point, 0);
+  }
+  _deleteRec(node, point, depth){
+    if(!node){ log(`삭제 실패(없음): ${chipLabel(point)}`); return null; }
+    const dim = depth % this.k;
+
+    if(eqPoint(node.p, point)){
+      if(node.right){
+        const m = this._findMin(node.right, depth+1, dim);
+        const rep = [...m.p];
+        node.p = rep;
+        node.right = this._deleteRec(node.right, rep, depth+1);
+        log(`삭제 대체: 오른쪽의 dim${dim} 최소로 대체 ${chipLabel(rep)}`);
+        return node;
+      }else if(node.left){
+        const Mx = this._findMax(node.left, depth+1, dim);
+        const rep = [...Mx.p];
+        node.p = rep;
+        node.left = this._deleteRec(node.left, rep, depth+1);
+        log(`삭제 대체: 왼쪽의 dim${dim} 최대로 대체 ${chipLabel(rep)}`);
+        return node;
+      }else{
+        log(`삭제: 단말 제거 ${chipLabel(point)}`); 
+        return null;
+      }
+    }
+
+    if(point[dim] < node.p[dim]) node.left = this._deleteRec(node.left, point, depth+1);
+    else node.right = this._deleteRec(node.right, point, depth+1);
+    return node;
+  }
+
+  _findMin(node, depth, targetDim){
+    if(!node) return null;
+    const dim = depth % this.k;
+    if(dim === targetDim){
+      const leftMin = this._findMin(node.left, depth+1, targetDim);
+      return this._minNode(node, leftMin, targetDim);
+    }else{
+      const l = this._findMin(node.left, depth+1, targetDim);
+      const r = this._findMin(node.right, depth+1, targetDim);
+      return this._minNode(this._minNode(node, l, targetDim), r, targetDim);
+    }
+  }
+  _findMax(node, depth, targetDim){
+    if(!node) return null;
+    const dim = depth % this.k;
+    if(dim === targetDim){
+      const rmax = this._findMax(node.right, depth+1, targetDim);
+      return this._maxNode(node, rmax, targetDim);
+    }else{
+      const l = this._findMax(node.left, depth+1, targetDim);
+      const r = this._findMax(node.right, depth+1, targetDim);
+      return this._maxNode(this._maxNode(node, l, targetDim), r, targetDim);
+    }
+  }
+  _minNode(a,b,dim){
+    if(!a) return b; if(!b) return a;
+    if(a.p[dim] < b.p[dim]) return a;
+    if(a.p[dim] > b.p[dim]) return b;
+    return lexLess(a.p,b.p) ? a : b;
+  }
+  _maxNode(a,b,dim){
+    if(!a) return b; if(!b) return a;
+    if(a.p[dim] > b.p[dim]) return a;
+    if(a.p[dim] < b.p[dim]) return b;
+    return lexLess(a.p,b.p) ? b : a;
+  }
+}
+
+/* ========= 레이아웃 & 렌더 ========= */
+/*  - X좌표: 중위(inorder) 순회
+    - Y좌표: depth
+    - 노드 실측폭으로 좌/우 여백 보정(왼쪽 잘림 방지)
+    - 컨테이너(트리 영역)에 맞추어 자동 간격 축소 + 최종 scale 적용 → 스크롤 없음  */
+const BASE_MARGIN=36;                 // 좌우 기본 여백
+const XSPACE_MIN=110, XSPACE_BASE=220; // 슬롯 최소/기본 폭
+const YSPACE_MIN=70,  YSPACE_BASE=110; // 레벨 간 최소/기본 간격
+
+const scrollBox=document.getElementById('treeScroll');
+const zoomWrap=document.getElementById('zoomWrap');
+const canvas=document.getElementById('canvas');
+const edgeSvg=document.getElementById('edgeSvg');
+const sizeInfo=document.getElementById('sizeInfo');
+
+function layoutTree(root){
+  if(!root) return {pos:new Map(), widthUnits:1, levels:1, depths:new Map()};
+  const pos=new Map(), depths=new Map(); let nextX=0, maxDepth=0;
+  (function dfs(n,d){
+    if(!n) return;
+    dfs(n.left, d+1);
+    pos.set(n,{x:nextX++, y:d}); depths.set(n,d); maxDepth=Math.max(maxDepth,d);
+    dfs(n.right, d+1);
+  })(root,0);
+  return {pos, widthUnits:nextX, levels:maxDepth+1, depths};
+}
+
+function renderTree(root,k){
+  // 초기 정리
+  canvas.querySelectorAll('.node').forEach(n=>n.remove());
+  edgeSvg.innerHTML='';
+  zoomWrap.style.transform='scale(1)'; // 측정 전 원본 크기로
+
+  if(!root){
+    canvas.style.width='100%'; canvas.style.height='260px';
+    sizeInfo.textContent='노드 0'; return;
+  }
+
+  const {pos, widthUnits, levels, depths} = layoutTree(root);
+
+  // 1) 노드 DOM 생성(폭 측정) + split 차원 하이라이트
+  const nodeDom = new Map();
+  let maxWidth = 0;
+  pos.forEach((p,node)=>{
+    const depth = depths.get(node);
+    const splitDim = depth % k;
+
+    const box=el('div','node'+((!node.left && !node.right)?' leaf':''));
+    const tuple=el('div','tuple');
+    node.p.forEach((v,idx)=>{
+      const key=el('div','key'+(idx===splitDim?' hl':''), v);
+      tuple.appendChild(key);
+    });
+    box.appendChild(tuple);
+    const tag=el('span','dimtag', `dim${splitDim}`);
+    box.appendChild(tag);
+
+    box.style.visibility='hidden'; box.style.left='0px'; box.style.top='0px';
+    canvas.appendChild(box);
+
+    const w=box.offsetWidth; maxWidth=Math.max(maxWidth,w);
+    nodeDom.set(node,{box,width:w,splitDim});
+  });
+
+  // 2) 가용 크기에 맞춰 슬롯 폭/레벨 간격을 먼저 줄임
+  const availW = scrollBox.clientWidth || 900;
+  const availH = scrollBox.clientHeight || 500;
+
+  // 좌우 여백은 노드 최대폭의 절반만큼 더 확보(잘림 방지)
+  const leftMargin  = BASE_MARGIN + Math.ceil(maxWidth/2) + 12;
+  const rightMargin = BASE_MARGIN + Math.ceil(maxWidth/2) + 12;
+
+  // 기본 간격
+  let XSPACE = Math.max(XSPACE_MIN, Math.ceil(maxWidth*0.65) + 80, XSPACE_BASE);
+  let YSPACE = YSPACE_BASE;
+
+  // 가용 너비로 1차 조정(너비에 우선 맞춤)
+  const slots = Math.max(1, widthUnits);
+  const maxXspaceByWidth = Math.floor(Math.max(120, (availW - leftMargin - rightMargin) / slots));
+  if (Number.isFinite(maxXspaceByWidth) && maxXspaceByWidth > 0){
+    XSPACE = Math.min(XSPACE, Math.max(XSPACE_MIN, maxXspaceByWidth));
+  }
+
+  // 가용 높이로 1차 조정
+  const rows = Math.max(1, levels-1);
+  const maxYspaceByHeight = Math.floor(Math.max(80, (availH - 2*BASE_MARGIN - 80) / rows));
+  if (Number.isFinite(maxYspaceByHeight) && maxYspaceByHeight > 0){
+    YSPACE = Math.min(YSPACE, Math.max(YSPACE_MIN, maxYspaceByHeight));
+  }
+
+  // 계산된 원본 크기
+  const width  = leftMargin + slots*XSPACE + rightMargin;
+  const height = BASE_MARGIN*2 + rows*YSPACE + 80;
+
+  canvas.style.width  = width+'px';
+  canvas.style.height = height+'px';
+  edgeSvg.setAttribute('width',width);
+  edgeSvg.setAttribute('height',height);
+
+  // 3) 엣지(직교 경로: 길게 보이지 않도록 중간 수평/수직을 사용)
+  pos.forEach((p,node)=>{
+    const cx = leftMargin + p.x*XSPACE;
+    const cy = BASE_MARGIN + p.y*YSPACE;
+    [['left',node.left],['right',node.right]].forEach(([side,ch])=>{
+      if(!ch) return;
+      const q = pos.get(ch);
+      const tx = leftMargin + q.x*XSPACE;
+      const ty = BASE_MARGIN + q.y*YSPACE;
+      const midY = Math.round((cy+ty)/2); // 중간 수평 레벨
+      const path=document.createElementNS('http://www.w3.org/2000/svg','path');
+      const d = `M ${cx} ${cy+18} L ${cx} ${midY} L ${tx} ${midY} L ${tx} ${ty-18}`;
+      path.setAttribute('d',d);
+      path.setAttribute('fill','none');
+      path.setAttribute('stroke','#3b82f6');
+      path.setAttribute('stroke-width','2');
+      path.setAttribute('opacity','0.9');
+      edgeSvg.appendChild(path);
+    });
+  });
+
+  // 4) 노드 위치 지정(가로 중앙 = 중심X − 폭/2)
+  pos.forEach((p,node)=>{
+    const dom=nodeDom.get(node);
+    const cx = leftMargin + p.x*XSPACE;
+    const cy = BASE_MARGIN + p.y*YSPACE;
+    dom.box.style.left = (cx - dom.width/2) + 'px';
+    dom.box.style.top  = cy + 'px';
+    dom.box.style.visibility='visible';
+  });
+
+  // 5) 최종 화면 맞춤(스케일). 스크롤 없는 상태로 보이게 함.
+  //    - 여유가 부족하면 축소(s<1), 충분하면 s=1
+  const scaleX = (availW-2)  / width;
+  const scaleY = (availH-2)  / height;
+  const s = Math.min(1, scaleX, scaleY);
+  zoomWrap.style.transform = `scale(${s})`;
+
+  sizeInfo.textContent = `레벨 ${levels} · 노드 ${pos.size} · 원본 ${width}×${height}px · 스케일 ${s.toFixed(2)}`;
+}
+
+/* ========= 스냅샷(Undo/Redo) ========= */
+function exportKD(node){
+  if(!node) return null;
+  return {p:[...node.p], left:exportKD(node.left), right:exportKD(node.right)};
+}
+function importKD(obj){
+  if(!obj) return null;
+  const n=new KDNode(obj.p);
+  n.left=importKD(obj.left);
+  n.right=importKD(obj.right);
+  return n;
+}
+let history=[], histIdx=0;
+function snapshot(k, tree, insQ, delQ){
+  return {k, root:exportKD(tree.root), insQ:insQ.map(p=>[...p]), delQ:delQ.map(p=>[...p]), log:[...logLines]};
+}
+function applySnapshot(snap){
+  k = snap.k;
+  kd = new KDTree(k);
+  kd.root = importKD(snap.root);
+  insQueue = snap.insQ.map(p=>[...p]);
+  delQueue = snap.delQ.map(p=>[...p]);
+  logLines = [...snap.log];
+  const box=document.getElementById('log'); box.innerHTML='';
+  for(const m of logLines){ const d=document.createElement('div'); d.textContent=m; box.appendChild(d); }
+  renderChips();
+  renderTree(kd.root,k);
+  updateUndoRedoButtons();
+}
+function pushHistory(){
+  if(histIdx < history.length) history.splice(histIdx);
+  history.push(snapshot(k, kd, insQueue, delQueue));
+  histIdx = history.length;
+  updateUndoRedoButtons();
+}
+function updateUndoRedoButtons(){
+  document.getElementById('undoBtn').disabled = (histIdx<=1);
+  document.getElementById('redoBtn').disabled = (histIdx>=history.length);
+}
+
+/* ========= 페이지 제어 ========= */
+const kInput=document.getElementById('kInput');
+const insCountInput=document.getElementById('insCountInput');
+const delCountInput=document.getElementById('delCountInput');
+const startBtn=document.getElementById('startBtn');
+const insChips=document.getElementById('insChips');
+const delChips=document.getElementById('delChips');
+const doInsert=document.getElementById('doInsert');
+const doDelete=document.getElementById('doDelete');
+const undoBtn=document.getElementById('undoBtn');
+const redoBtn=document.getElementById('redoBtn');
+
+let k=3, kd=null, insQueue=[], delQueue=[];
+
+function renderChips(){
+  insChips.innerHTML=''; delChips.innerHTML='';
+  insQueue.forEach((p,i)=>insChips.appendChild(el('div','chip'+(i===0?' pending':''), chipLabel(p))));
+  delQueue.forEach((p,i)=>delChips.appendChild(el('div','chip'+(i===0?' pending':''), chipLabel(p))));
+}
+
+function init(){
+  k = Math.max(2, Math.min(6, Number(kInput.value)||3)); kInput.value=String(k);
+  kd = new KDTree(k);
+
+  const nIns = Math.max(5, Math.min(50, Number(insCountInput.value)||16));
+  insQueue = randUniquePoints(nIns, k);
+  const nDel = Math.max(3, Math.min(insQueue.length, Number(delCountInput.value)||8));
+  const shuffled = [...insQueue].sort(()=>Math.random()-0.5);
+  delQueue = shuffled.slice(0, nDel);
+
+  // 로그 초기화
+  document.getElementById('log').innerHTML=''; logLines=[]; log(`초기화 완료 (k=${k})`);
+
+  renderChips(); renderTree(kd.root,k);
+
+  history=[]; histIdx=0; pushHistory();
+}
+
+startBtn.addEventListener('click', init);
+
+doInsert.addEventListener('click', ()=>{
+  if(!kd) init();
+  if(insQueue.length===0){ log('삽입 후보가 모두 소진되었습니다.'); pushHistory(); return; }
+  const p = insQueue.shift(); renderChips();
+  try{ kd.insert(p); }catch(e){ log('삽입 오류: '+e.message); }
+  renderTree(kd.root,k);
+  pushHistory();
+});
+
+doDelete.addEventListener('click', ()=>{
+  if(!kd) init();
+  if(delQueue.length===0){ log('삭제 후보가 모두 소진되었습니다.'); pushHistory(); return; }
+  const p = delQueue.shift(); renderChips();
+  try{ kd.delete(p); }catch(e){ log('삭제 오류: '+e.message); }
+  renderTree(kd.root,k);
+  pushHistory();
+});
+
+undoBtn.addEventListener('click', ()=>{
+  if(histIdx<=1) return;
+  histIdx--;
+  applySnapshot(history[histIdx-1]);
+});
+redoBtn.addEventListener('click', ()=>{
+  if(histIdx>=history.length) return;
+  histIdx++;
+  applySnapshot(history[histIdx-1]);
+});
+
+/* 창 크기 변동 시 자동 재적용(스크롤 없이 보기) */
+window.addEventListener('resize', ()=>{ if(kd) renderTree(kd.root,k); });
+
+// 첫 로드 자동 초기화
+init();
+</script>
+</body>
+</html>
